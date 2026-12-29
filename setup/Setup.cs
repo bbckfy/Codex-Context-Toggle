@@ -10,7 +10,7 @@ using System.Text;
 using System.Collections.Generic;
 
 [assembly:AssemblyTitle("Codex Context Toggle Setup")]
-[assembly:AssemblyVersion("2.2.0.0")]
+[assembly:AssemblyVersion("2.2.1.0")]
 namespace LocalContextSetup
 {
 internal static class Store
@@ -224,7 +224,7 @@ static class I18n
 }
 class Setup
 {
-    const string Title = "Codex Context Toggle   ·   2.2.0";
+    const string Title = "Codex Context Toggle   ·   2.2.1";
     [DllImport("user32.dll")]
     static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [STAThread]

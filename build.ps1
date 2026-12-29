@@ -15,7 +15,7 @@ try {
     }
     & go build -buildvcs=false -trimpath -ldflags '-s -w' -o dist\ContextSwitch.exe .\bridge
     if ($LASTEXITCODE -ne 0) { throw 'Go compilation failed.' }
-    $panel = @('panel\Data.cs','panel\Toggle.cs','panel\Language.cs')
+    $panel = @('panel\Data.cs','panel\Toggle.cs','panel\Language.cs','panel\Popup.cs')
     $desktop = @('/target:winexe','/win32manifest:setup\app.manifest')
     Build-DesktopTarget 'ContextToggle' $panel $desktop
     $resources = @(
@@ -31,6 +31,11 @@ try {
         Build-DesktopTarget 'UITest' ($panel + 'tests\UITest.cs') @('/target:exe','/main:LocalContext.UITest')
     }
     if ($Test) {
+        & go test -count=1 ./bridge
+        if ($LASTEXITCODE -ne 0) { throw 'Adapter tests failed.' }
+        Build-DesktopTarget 'MenuTest' ($panel + 'tests\MenuTest.cs') @('/target:exe','/main:LocalContext.MenuTest')
+        & .\dist\MenuTest.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Menu test failed.' }
         Build-DesktopTarget 'InstallerTest' @('setup\Setup.cs','tests\InstallerTest.cs') ($resources + @('/target:exe','/main:InstallerTest'))
         & .\dist\InstallerTest.exe
         if ($LASTEXITCODE -ne 0) { throw 'Installer test failed.' }
@@ -38,6 +43,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Config test failed." }
         & python -X utf8 tests\integration.py
         if ($LASTEXITCODE -ne 0) { throw 'Loopback test failed.' }
+        & python -X utf8 tests\integration.py --legacy
+        if ($LASTEXITCODE -ne 0) { throw 'Legacy layout test failed.' }
     }
     if ($Demo) {
         & .\dist\UITest.exe demo

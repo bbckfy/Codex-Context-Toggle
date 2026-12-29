@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"strings"
 	"syscall"
@@ -72,8 +71,17 @@ func store(path string, o Obj) {
 	}
 	defer os.Remove(tmp.Name())
 	_, e = tmp.Write(data)
-	if tmp.Close() == nil && e == nil {
-		os.Rename(tmp.Name(), path)
+	if tmp.Close() != nil || e != nil {
+		return
+	}
+	// A reader on Windows can briefly hold a handle without delete sharing.
+	for i := 0; i < 3; i++ {
+		if os.Rename(tmp.Name(), path) == nil {
+			return
+		}
+		if i < 2 {
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 }
 
@@ -160,13 +168,24 @@ func binary() string {
 	}
 	return pin
 }
+
+// Pre-release local installations use the same executable names under
+// CODEX_HOME/context-switch/bin. Keep their live state and preferences there.
+func stateRoot(base, executable string) string {
+	legacy := filepath.Join(base, "context-switch")
+	if strings.EqualFold(filepath.Dir(executable), filepath.Join(legacy, "bin")) {
+		return legacy
+	}
+	return filepath.Join(base, "context-toggle")
+}
 func main() {
 	home = os.Getenv("CODEX_HOME")
 	if home == "" {
 		user, _ := os.UserHomeDir()
 		home = filepath.Join(user, ".codex")
 	}
-	dir = filepath.Join(home, "context-toggle", "live")
+	self, _ := os.Executable()
+	dir = filepath.Join(stateRoot(home, self), "live")
 	args := os.Args[1:]
 	stdio := false
 	for i, a := range args {
@@ -234,7 +253,7 @@ func main() {
 			}
 		}
 	}
-	b := &bridge{input: input, client: lines(os.Stdin), server: lines(output), threads: map[string]*session{}, calls: map[string]Obj{}, prefix: "context-switch-" + nonce() + "-"}
+	b := newBridge(input, os.Stdout, lines(os.Stdin), lines(output))
 	b.run()
 	input.Close()
 	go func() { time.Sleep(6 * time.Second); child.Process.Kill() }()
@@ -269,21 +288,28 @@ type session struct {
 	seed, settings                      Obj
 	used, actual, expected, loaded      int
 	turn                                string
-	starting                            bool
+	lastDone                            string
+	starting, queueCalls                int
+	active, queued                      bool
+	epoch                               uint64
+	after, idleSince                    time.Time
 	normal, extended                    int
 	lastFocus                           int64
 }
 
 // This is the entire on-disk state shared with the widget. Never serialize
 // the RPC seed, provider configuration, instructions or message contents.
+func (s *session) busy() bool { return s.starting > 0 || s.active || s.turn != "" }
+
 func (s *session) save() {
 	store(filepath.Join(dir, s.id+".json"), Obj{
 		"instance": s.instance,
 		"pid":      os.Getpid(), "model": s.model, "phase": s.phase, "request": s.request,
 		"used": s.used, "observed": s.actual, "loaded": s.loaded, "expected": s.expected,
 		"at":         time.Now().Unix(),
-		"idleSwitch": true, "running": s.starting || s.turn != "",
-		"normal": s.normal, "extended": s.extended, "focused": s.lastFocus})
+		"idleSwitch": true, "running": s.busy(), "queueBusy": s.queued || s.queueCalls > 0,
+		"adapterVersion": "2.2.1",
+		"normal":         s.normal, "extended": s.extended, "focused": s.lastFocus})
 }
 func (s *session) setModel(model string) {
 	if model == "" {
@@ -313,45 +339,63 @@ func (b *bridge) drop(id string) {
 func (s *session) phaseIs(v string) { s.phase = v; s.save() }
 
 type bridge struct {
-	input          io.WriteCloser
-	client, server <-chan []byte
-	threads        map[string]*session
-	calls          map[string]Obj
-	starts         map[string]*session
-	prefix, locked string
-	held           [][]byte
-	waiting        []*session
-	seq            int
-	dead           bool
+	input, output    io.Writer
+	client, server   <-chan []byte
+	threads          map[string]*session
+	calls            map[string]Obj
+	starts, queues   map[string]*session
+	prefix, locked   string
+	held             [][]byte
+	reloading, yield bool
+	deadline         time.Time
+	seq              int
+	dead             bool
+}
+
+func newBridge(in, out io.Writer, client, server <-chan []byte) *bridge {
+	return &bridge{input: in, output: out, client: client, server: server, threads: map[string]*session{},
+		calls: map[string]Obj{}, starts: map[string]*session{}, queues: map[string]*session{}, prefix: "context-switch-" + nonce() + "-"}
 }
 
 func decode(line []byte) Obj { var o Obj; json.Unmarshal(line, &o); return o }
 func (b *bridge) run() {
-	b.starts = map[string]*session{}
-	tick := time.NewTicker(300 * time.Millisecond)
+	tick := time.NewTicker(120 * time.Millisecond)
 	defer tick.Stop()
-	var last time.Time
+	var last, retry time.Time
 	for !b.dead {
-		if len(b.waiting) > 0 {
-			s := b.waiting[0]
-			b.waiting = b.waiting[1:]
-			if !s.starting && s.turn == "" && b.threads[s.id] == s {
-				b.apply(s)
-			}
-			continue
-		}
 		select {
-		case <-tick.C:
-			// The UI commits by atomic rename. A single directory timestamp
-			// check is enough when no switches were clicked.
+		case now := <-tick.C:
+			// An atomic replacement need not advance the directory timestamp
+			// on all Windows filesystems. Also check on a bounded fallback.
 			info, err := os.Stat(dir)
-			if err != nil || last.Equal(info.ModTime()) {
+			if err != nil || last.Equal(info.ModTime()) && now.Before(retry) {
 				continue
 			}
-			last = info.ModTime()
+			last, retry = info.ModTime(), now.Add(750*time.Millisecond)
 			for _, s := range b.threads {
-				if !s.starting && s.turn == "" {
-					b.waiting = append(b.waiting, s)
+				if b.dead {
+					return
+				}
+				if s.busy() && s.idleSince.IsZero() || s.queueCalls > 0 {
+					continue
+				}
+				if !s.idleSince.IsZero() {
+					// Idle can precede turn/completed. Recover if the final
+					// notification was omitted, never during a pending start.
+					if now.Sub(s.idleSince) < 600*time.Millisecond || s.starting > 0 {
+						retry = now
+						continue
+					}
+					s.turn, s.active, s.idleSince = "", false, time.Time{}
+					s.save()
+				}
+				if now.Before(s.after) {
+					retry = minTime(retry, s.after)
+					continue
+				}
+				b.apply(s, nil)
+				if !s.after.IsZero() && s.after.After(now) {
+					retry = minTime(retry, s.after)
 				}
 			}
 		case line, ok := <-b.client:
@@ -368,6 +412,13 @@ func (b *bridge) run() {
 	}
 }
 
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
 const fields = "config baseInstructions developerInstructions useSearchMcp personality"
 
 func (b *bridge) fromClient(line []byte) {
@@ -375,36 +426,113 @@ func (b *bridge) fromClient(line []byte) {
 	m := str(v["method"])
 	p := obj(v["params"])
 	id := str(p["threadId"])
+	otherModel := false
+	if s := b.threads[id]; s != nil {
+		model := str(p["model"])
+		otherModel = model != "" && model != s.model
+	}
 	if b.locked != "" && id == b.locked && m != "" {
+		// The initiating line is already at the front. Never recurse into
+		// apply while draining, including for a second turn/start.
 		b.held = append(b.held, line)
+		if otherModel || m != "turn/start" && m != "turn/steer" {
+			b.yield = true
+		}
 		return
 	}
+	if m == "turn/start" && b.locked == "" && !otherModel {
+		if s := b.threads[id]; s != nil && !s.busy() && s.queueCalls == 0 && b.apply(s, line) {
+			return
+		}
+	}
+	b.forward(line, v)
+}
+
+func (b *bridge) forward(line []byte, v Obj) {
+	m := str(v["method"])
+	p := obj(v["params"])
+	id := str(p["threadId"])
+	key := fmt.Sprint(v["id"])
 	if m == "thread/start" || m == "thread/resume" || m == "thread/fork" {
-		b.calls[fmt.Sprint(v["id"])] = selectKeys(p, fields)
+		b.calls[key] = selectKeys(p, fields)
 	}
 	if m == "thread/unsubscribe" || m == "thread/archive" || m == "thread/delete" {
 		b.drop(id)
 	}
-	if m == "turn/start" {
-		if s := b.threads[id]; s != nil {
-			if b.locked == "" && s.turn == "" && !s.starting && len(b.held) == 0 {
-				b.apply(s)
-			}
+	if s := b.threads[id]; s != nil {
+		if m == "turn/start" || m == "thread/queue/start" {
 			s.setModel(str(p["model"]))
 			s.lastFocus = time.Now().UnixMilli()
-			s.starting = true
-			b.starts[fmt.Sprint(v["id"])] = s
+			s.starting++
+			s.epoch++
+			s.idleSince = time.Time{}
+			b.starts[key] = s
 			s.save()
+		} else if strings.HasPrefix(m, "thread/queue/") && m != "thread/queue/list" {
+			s.queueCalls++
+			s.epoch++
+			b.queues[key] = s
 		}
 	}
 	if _, err := b.input.Write(line); err != nil {
 		b.dead = true
 	}
 }
+
+func (b *bridge) reply(v Obj) {
+	k := fmt.Sprint(v["id"])
+	r := obj(v["result"])
+	if s, ok := b.queues[k]; ok {
+		delete(b.queues, k)
+		s.queueCalls--
+		if b.threads[s.id] == s {
+			if r["queuedSubmission"] != nil {
+				s.queued = true
+			}
+			s.after = time.Now().Add(150 * time.Millisecond)
+			s.save()
+		}
+	}
+	if s, ok := b.starts[k]; ok {
+		delete(b.starts, k)
+		s.starting--
+		if b.threads[s.id] == s {
+			turn := obj(r["turn"])
+			if str(turn["status"]) == "inProgress" && str(turn["id"]) != s.lastDone &&
+				s.turn == "" && s.idleSince.IsZero() {
+				s.turn = str(turn["id"])
+			}
+			s.save()
+		}
+	}
+	seed, ok := b.calls[k]
+	if !ok {
+		return
+	}
+	delete(b.calls, k)
+	t := obj(r["thread"])
+	id := str(t["id"])
+	if !valid.MatchString(id) || t["ephemeral"] == true || t["canAcceptDirectInput"] == false || str(t["parentThreadId"]) != "" {
+		return
+	}
+	s := b.threads[id]
+	if s == nil {
+		s = &session{id: id, instance: nonce(), phase: "ready", seed: Obj{}}
+		b.threads[id] = s
+	}
+	merge(s.seed, seed)
+	s.setModel(str(r["model"]))
+	if obj(t["status"])["type"] == "active" {
+		s.active = true
+		s.idleSince = time.Time{}
+	}
+	s.lastFocus = time.Now().UnixMilli()
+	s.save()
+}
+
 func (b *bridge) fromServer(line []byte) {
-	// Forward all desktop traffic byte-for-byte except our private RPC replies.
-	if !bytes.Contains(line, []byte(b.prefix)) && !bytes.Contains(line, []byte("thread/")) && !bytes.Contains(line, []byte("turn/")) && len(b.calls) == 0 && len(b.starts) == 0 {
-		if _, e := os.Stdout.Write(line); e != nil {
+	if !bytes.Contains(line, []byte(b.prefix)) && !bytes.Contains(line, []byte("thread/")) && !bytes.Contains(line, []byte("turn/")) && len(b.calls) == 0 && len(b.starts) == 0 && len(b.queues) == 0 {
+		if _, e := b.output.Write(line); e != nil {
 			b.dead = true
 		}
 		return
@@ -414,71 +542,84 @@ func (b *bridge) fromServer(line []byte) {
 	if m == "" && strings.HasPrefix(str(v["id"]), b.prefix) {
 		return
 	}
-	if _, e := os.Stdout.Write(line); e != nil {
+	p := obj(v["params"])
+	id := str(p["threadId"])
+	if m == "thread/started" {
+		id = str(obj(p["thread"])["id"])
+	}
+	s := b.threads[id]
+	// A private unsubscribe/resume emits transient notLoaded, idle and
+	// historical usage. Never tell the desktop its live chat disappeared.
+	// All genuine turns, queue changes, errors and other chats pass through.
+	if s != nil && id == b.locked && b.reloading && !s.busy() {
+		switch m {
+		case "thread/closed", "thread/started", "thread/tokenUsage/updated":
+			return
+		case "thread/status/changed":
+			status := str(obj(p["status"])["type"])
+			if status == "notLoaded" || status == "idle" {
+				return
+			}
+		}
+	}
+	if _, e := b.output.Write(line); e != nil {
 		b.dead = true
 		return
 	}
 	if m == "" && v["id"] != nil {
-		k := fmt.Sprint(v["id"])
-		if s, ok := b.starts[k]; ok {
-			delete(b.starts, k)
-			if v["error"] != nil {
-				s.starting = false
-				s.save()
-			}
-		}
-		if seed, ok := b.calls[k]; ok {
-			delete(b.calls, k)
-			r := obj(v["result"])
-			t := obj(r["thread"])
-			id := str(t["id"])
-			if !valid.MatchString(id) || t["ephemeral"] == true || t["canAcceptDirectInput"] == false || str(t["parentThreadId"]) != "" {
-				return
-			}
-			s := b.threads[id]
-			if s == nil {
-				s = &session{id: id, instance: nonce(), phase: "ready", seed: Obj{}}
-				b.threads[id] = s
-			}
-			merge(s.seed, seed)
-			s.setModel(str(r["model"]))
-			if s.lastFocus == 0 {
-				s.lastFocus = time.Now().UnixMilli()
-			}
-			s.save()
-		}
+		b.reply(v)
 		return
 	}
-	p := obj(v["params"])
-	id := str(p["threadId"])
-	s := b.threads[id]
-	if s == nil || b.locked == id {
+	if s == nil {
 		return
 	}
 	switch m {
 	case "thread/settings/updated":
+		if b.reloading && b.locked == id {
+			return
+		}
 		ts := obj(p["threadSettings"])
 		s.settings = selectKeys(ts, "summary environments")
 		s.setModel(str(ts["model"]))
+		s.save()
+	case "thread/queue/changed":
+		s.epoch++
+		s.queued = true
+		s.after = time.Now().Add(150 * time.Millisecond)
+		s.save()
+	case "thread/status/changed":
+		switch str(obj(p["status"])["type"]) {
+		case "active":
+			s.epoch++
+			s.active = true
+			s.idleSince = time.Time{}
+			s.save()
+		case "idle":
+			if s.busy() {
+				s.idleSince = time.Now()
+				s.after = s.idleSince.Add(150 * time.Millisecond)
+			}
+		}
 	case "turn/started":
-		s.starting = false
+		s.epoch++
+		s.queued = false
+		s.active = true
 		s.turn = str(obj(p["turn"])["id"])
+		s.idleSince = time.Time{}
+		s.lastFocus = time.Now().UnixMilli()
 		s.save()
 	case "thread/tokenUsage/updated":
-		// Historical usage on resume is useful for the shrink guard. Never
-		// treat the old budget as confirmation of a fresh runtime window.
-		if s.turn == "" && s.actual == 0 && s.phase == "ready" {
-			if n := number(obj(obj(p["tokenUsage"])["last"])["totalTokens"]); n > 0 {
-				s.used = n
-				s.save()
-			}
+		// Historical usage protects against shrinking without confirming a new window.
+		u := obj(p["tokenUsage"])
+		usage := number(obj(u["last"])["totalTokens"])
+		if s.turn == "" && s.actual == 0 && s.phase == "ready" && usage > 0 {
+			s.used = usage
+			s.save()
 		}
 		if s.turn == "" || s.turn != str(p["turnId"]) {
 			return
 		}
-		u := obj(p["tokenUsage"])
 		w := number(u["modelContextWindow"])
-		usage := number(obj(u["last"])["totalTokens"])
 		if w > 0 && usage > 0 {
 			s.actual = w
 			s.loaded = w
@@ -493,20 +634,32 @@ func (b *bridge) fromServer(line []byte) {
 			s.save()
 		}
 	case "turn/completed":
-		s.turn = ""
-		s.starting = false
-		s.save()
-		if obj(p["turn"])["status"] == "completed" {
-			b.waiting = append(b.waiting, s)
-		} else if req := read(filepath.Join(dir, s.id+".request")); req["instance"] == s.instance && str(req["request"]) != s.request {
-			s.request = str(req["request"])
-			s.phaseIs("cancelled")
+		turn := obj(p["turn"])
+		if done := str(turn["id"]); done != "" && s.turn != "" && s.turn != done {
+			return
 		}
+		s.epoch++
+		s.lastDone = str(turn["id"])
+		s.turn, s.active, s.idleSince = "", false, time.Time{}
+		// Codex may start a queued submission itself immediately after this
+		// event. Give that handoff priority and recheck before detaching.
+		s.after = time.Now().Add(150 * time.Millisecond)
+		if turn["status"] != "completed" {
+			if req := s.pending(); req != nil {
+				s.request = str(req["request"])
+				s.phase = "cancelled"
+			}
+		}
+		s.save()
 	case "thread/closed":
 		b.drop(id)
 	}
 }
+
 func (b *bridge) rpc(method string, p Obj) Obj {
+	if b.dead || !time.Now().Before(b.deadline) {
+		return nil
+	}
 	b.seq++
 	id := b.prefix + fmt.Sprint(b.seq)
 	data, e := json.Marshal(Obj{"method": method, "id": id, "params": p})
@@ -514,9 +667,10 @@ func (b *bridge) rpc(method string, p Obj) Obj {
 		return nil
 	}
 	if _, e = b.input.Write(append(data, 10)); e != nil {
+		b.dead = true
 		return nil
 	}
-	timer := time.NewTimer(8 * time.Second)
+	timer := time.NewTimer(time.Until(b.deadline))
 	defer timer.Stop()
 	for {
 		select {
@@ -540,6 +694,9 @@ func (b *bridge) rpc(method string, p Obj) Obj {
 				return nil
 			}
 			b.fromClient(line)
+			if b.yield && !b.reloading {
+				return nil
+			}
 		}
 	}
 }
@@ -563,120 +720,4 @@ func (s *session) limits(mode string) (int, int) {
 		return window, window * percent / 100
 	}
 	return 0, 0
-}
-func (b *bridge) apply(s *session) {
-	request := read(filepath.Join(dir, s.id+".request"))
-	token := str(request["request"])
-	if token == "" || token == s.request || request["instance"] != s.instance || !valid.MatchString(token) {
-		return
-	}
-	s.request = token
-	if age := time.Now().Unix() - int64(number(request["at"])); age > 3600 || age < -60 {
-		s.phaseIs("expired")
-		return
-	}
-	w, expected := s.limits(str(request["action"]))
-	if w == 0 || s.used <= 0 || request["model"] != s.model {
-		s.phaseIs("missing_measurement")
-		return
-	}
-	if s.phase == "awaiting_readback" && s.expected == expected {
-		s.save()
-		return
-	}
-	if s.loaded == expected && s.actual == expected && s.phase != "settings_unconfirmed" {
-		s.expected = expected
-		s.phaseIs("verified")
-		return
-	}
-	if s.used+16000 >= min(expected, w*9/10) {
-		s.phaseIs("insufficient_space")
-		return
-	}
-	b.locked = s.id
-	defer func() {
-		b.locked = ""
-		lines := b.held
-		b.held = nil
-		for _, line := range lines {
-			b.fromClient(line)
-		}
-	}()
-	s.expected = expected
-	s.phaseIs("applying")
-	before := b.rpc("thread/resume", Obj{"threadId": s.id, "excludeTurns": true})
-	t := obj(before["thread"])
-	if t["id"] != s.id || obj(t["status"])["type"] != "idle" || t["ephemeral"] == true || t["canAcceptDirectInput"] == false || before["model"] != s.model || before["approvalPolicy"] == nil || before["sandbox"] == nil {
-		s.phaseIs("not_idle")
-		return
-	}
-	resume := selectKeys(s.seed, fields)
-	merge(resume, selectKeys(before, "model modelProvider cwd approvalPolicy approvalsReviewer serviceTier runtimeWorkspaceRoots"))
-	if resume["serviceTier"] == nil {
-		delete(resume, "serviceTier")
-	}
-	resume["threadId"] = s.id
-	resume["excludeTurns"] = true
-	restore := selectKeys(before, "collaborationMode disabledPluginIds")
-	merge(restore, s.settings)
-	restore["threadId"] = s.id
-	if effort := before["reasoningEffort"]; effort != nil {
-		restore["effort"] = effort
-	}
-	// Decline a legacy sandbox that cannot carry its full protection
-	// through resume. Custom roots require a named profile.
-	if profile := str(obj(before["activePermissionProfile"])["id"]); profile != "" {
-		resume["permissions"] = profile
-	} else {
-		mode := map[string]string{"readOnly": "read-only", "workspaceWrite": "workspace-write", "dangerFullAccess": "danger-full-access"}[str(obj(before["sandbox"])["type"])]
-		sandbox := obj(before["sandbox"])
-		roots, _ := sandbox["writableRoots"].([]any)
-		if mode == "" || len(roots) > 0 || sandbox["excludeTmpdirEnvVar"] == true || sandbox["excludeSlashTmp"] == true {
-			s.phaseIs("unknown_permissions")
-			return
-		}
-		resume["sandbox"] = mode
-		restore["sandboxPolicy"] = before["sandbox"]
-	}
-	cfg := Obj{}
-	merge(cfg, obj(resume["config"]))
-	original := resume["config"]
-	cfg["model_context_window"] = w
-	cfg["model_auto_compact_token_limit"] = w * 9 / 10
-	cfg["model_auto_compact_token_limit_scope"] = "total"
-	resume["config"] = cfg
-	if b.rpc("thread/unsubscribe", Obj{"threadId": s.id})["status"] != "unsubscribed" {
-		b.rpc("thread/resume", Obj{"threadId": s.id, "excludeTurns": true})
-		s.phaseIs("detach_failed")
-		return
-	}
-	after := b.rpc("thread/resume", resume)
-	if after == nil {
-		resume["config"] = original
-		if b.rpc("thread/resume", resume) != nil {
-			b.rpc("thread/settings/update", restore)
-			s.phaseIs("restored")
-		} else {
-			s.phaseIs("resume_failed")
-		}
-		return
-	}
-	if b.rpc("thread/settings/update", restore) == nil {
-		s.loaded = 0
-		s.phaseIs("settings_unconfirmed")
-		return
-	}
-	check := b.rpc("thread/resume", Obj{"threadId": s.id, "excludeTurns": true})
-	keys := "model modelProvider cwd approvalPolicy approvalsReviewer sandbox activePermissionProfile serviceTier disabledPluginIds"
-	if before["serviceTier"] == nil && check["serviceTier"] == "default" {
-		check["serviceTier"] = nil
-	}
-	if obj(check["thread"])["id"] != s.id || !reflect.DeepEqual(selectKeys(before, keys), selectKeys(check, keys)) {
-		s.loaded = 0
-		s.phaseIs("settings_unconfirmed")
-		return
-	}
-	s.seed["config"] = cfg
-	s.loaded = expected
-	s.phaseIs("awaiting_readback")
 }

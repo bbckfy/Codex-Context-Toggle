@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -84,7 +84,15 @@ class Toggle : Form
     NotifyIcon tray;
     Icon mark;
     System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 250 };
-    ContextMenuStrip menu;
+    Popup menu;
+    bool trayMenu, justClosed;
+    int closedAt;
+    [DllImport("user32.dll")]
+    static extern int GetMessageTime();
+    protected bool MenuOpen
+    {
+        get { return menu != null; }
+    }
     EventWaitHandle wake;
     public Toggle()
     {
@@ -197,8 +205,8 @@ class Toggle : Form
                   24, 28, 119, 21, 0x546573, 12, false, false);
         using (var p = new Pen(C(0x637483), 1.4f * scale))
         {
-            g.DrawLines(
-                p, new[] { new Point(S(145), S(36)), new Point(S(149), S(40)), new Point(S(153), S(36)) });
+            int end = S(MenuOpen ? 40 : 36), middle = S(MenuOpen ? 36 : 40);
+            g.DrawLines(p, new[] { new Point(S(145), end), new Point(S(149), middle), new Point(S(153), end) });
         }
         var track =
             available ? (active ? (hover ? 0x086B57 : 0x078669) : (hover ? 0x6A7988 : 0x8896A4)) : 0xCDD5DE;
@@ -333,9 +341,17 @@ class Toggle : Form
             error = "";
             Invalidate();
         }
-        if (drag || (menu != null && menu.Visible))
-            return;
         var fg = GetForegroundWindow();
+        if (MenuOpen)
+        {
+            if (!trayMenu && (quiet || !IsWindowVisible(host) || IsIconic(host) ||
+                              (fg != IntPtr.Zero && fg != host && fg != Handle)))
+                menu.Cancel();
+            return;
+        }
+        if (drag && Capture)
+            return;
+        drag = false;
         bool front = IsChat(fg);
         if (!front && fg == Handle && IsWindow(host))
             front = true;
@@ -357,7 +373,8 @@ class Toggle : Form
                 return;
             }
         }
-        if ((front && !quiet && !Visible) || tickNo % 2 == 0 && front && !quiet || tickNo % 12 == 0)
+        if ((front && !quiet && (!Visible || tickNo % 2 == 0 || (current != null && current.Changing))) ||
+            tickNo % 12 == 0)
             UpdateChats();
         if (quiet || !front)
         {
@@ -378,6 +395,8 @@ class Toggle : Form
     }
     void HidePanel()
     {
+        if (MenuOpen)
+            menu.Cancel();
         quiet = true;
         Save();
         Hide();
@@ -388,79 +407,95 @@ class Toggle : Form
         UpdateChats();
         ShowPanel();
     }
-    void MenuAt(Point p)
+    void BuildMenu(Popup popup)
     {
-        if (menu != null)
+        var target = current;
+        if (target != null)
         {
-            menu.Dispose();
-            menu = null;
+            string label = target.Pending ? Language.Pick("取消等待中的切换", "Cancel pending switch") :
+                (target.On ? Language.Pick("关闭长上下文", "Disable Extended")
+                           : Language.Pick("开启长上下文", "Enable Extended"));
+            Action change = () =>
+            {
+                if (current != null && target.Instance == current.Instance &&
+                    target.On == current.On && target.PendingId == current.PendingId)
+                    Flip();
+            };
+            popup.Add(label, target.Enabled ? change : null);
+            popup.Add(Language.Pick("上次实测  ", "Last reading  ") + Chat.K(target.Last) +
+                      Language.Pick("    已用  ", "    Used  ") + Chat.K(target.Used));
+            if (!target.Modern)
+                popup.Add(Language.Pick("请完全退出并重新打开 Codex", "Fully quit and reopen Codex"));
+            else if (target.Pending || target.Phase == "awaiting_readback")
+                popup.Add(Language.Pick("目标  ", "Target  ") + Chat.K(target.Target) + "  ·  " + target.Brief);
+            popup.Separator();
         }
-        UpdateChats();
-        menu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = false };
-        menu.Font = new Font(Language.Chinese ? "Microsoft YaHei UI" : "Segoe UI", 9f);
-        if (current != null)
-        {
-            var target = current;
-            var item = menu.Items.Add(
-                (current.On ? Language.Pick("关闭", "Disable ") : Language.Pick("开启", "Enable ")) +
-                    Language.Pick("长上下文", "Extended"),
-                null,
-                (o, e) =>
-                {
-                    if (current != null && target.Instance == current.Instance && target.On == current.On)
-                        Flip();
-                });
-            item.Enabled = current.Enabled;
-            menu.Items
-                .Add(Language.Pick("上次实测  ", "Last reading  ") + Chat.K(current.Last) +
-                     Language.Pick("    已用  ", "    Used  ") + Chat.K(current.Used))
-                .Enabled = false;
-            if (current.Phase == "awaiting_readback")
-                menu.Items
-                    .Add(Language.Pick("目标  ", "Target  ") + Chat.K(current.Expected) +
-                         Language.Pick("，下轮自动核验", " · Verify next turn"))
-                    .Enabled = false;
-
-            menu.Items.Add(new ToolStripSeparator());
-        }
-        var auto = new ToolStripMenuItem(Language.Pick("跟随最近使用的对话", "Follow most recent chat"), null,
-                                         (o, e) => Choose("")) { Checked = pin == "" };
-        menu.Items.Add(auto);
+        popup.Add(Language.Pick("跟随最近使用的对话", "Follow most recent chat"), () => Choose(""), pin == "");
         foreach (var c in chats)
         {
             string id = c.Id;
             string name = c.Name.Length > 26 ? c.Name.Substring(0, 25) + "…" : c.Name;
-            var item = new ToolStripMenuItem(name.Replace("&", "&&") + "    · " + id.Substring(id.Length - 6),
-                                             null, (o, e) => Choose(id)) { Checked = pin == id };
-            item.ToolTipText = c.Detail;
-            menu.Items.Add(item);
+            popup.Add(name + "    · " + id.Substring(id.Length - 6), () => Choose(id), pin == id);
         }
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Language.Chinese ? "English" : "简体中文", null,
-                       (o, e) =>
-                       {
-                           Language.Chinese = !Language.Chinese;
-                           Save();
-                           UpdateChats();
-                       });
-        menu.Items.Add(Language.Pick("恢复默认位置", "Reset position"), null,
-                       (o, e) =>
-                       {
-                           dx = null;
-                           dy = null;
-                           ShowPanel();
-                       });
-        menu.Items.Add(quiet ? Language.Pick("显示开关", "Show toggle")
-                             : Language.Pick("收至托盘", "Hide to tray"),
-                       null,
-                       (o, e) =>
-                       {
-                           if (quiet)
-                               ShowPanel();
-                           else
-                               HidePanel();
-                       });
-        menu.Show(p);
+        popup.Separator();
+        popup.Add(Language.Chinese ? "English" : "简体中文", () =>
+        {
+            Language.Chinese = !Language.Chinese;
+            Save();
+            UpdateChats();
+        });
+        popup.Add(Language.Pick("恢复默认位置", "Reset position"), () =>
+        {
+            dx = null;
+            dy = null;
+            ShowPanel();
+        });
+        popup.Add(quiet ? Language.Pick("显示开关", "Show toggle") : Language.Pick("收至托盘", "Hide to tray"),
+                  () => { if (quiet) ShowPanel(); else HidePanel(); });
+    }
+    void MenuAt(Point p, bool fromTray = false)
+    {
+        if (MenuOpen)
+        {
+            menu.Cancel();
+            return;
+        }
+        drag = false;
+        Capture = false;
+        tip.Hide(this);
+        UpdateChats();
+        var previous = GetForegroundWindow();
+        Action selected = null;
+        trayMenu = fromTray;
+        try
+        {
+            using (menu = new Popup())
+            {
+                BuildMenu(menu);
+                // The floating switch never activates on hover. Give just the
+                // menu focus so Escape cannot interrupt the underlying chat.
+                SetForegroundWindow(Handle);
+                Refresh();
+                selected = menu.Show(Handle, p, fromTray ? Rectangle.Empty : Bounds);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            Flash(Language.Pick("请重试", "Retry"));
+        }
+        finally
+        {
+            menu = null;
+            trayMenu = false;
+            closedAt = Environment.TickCount;
+            justClosed = true;
+            if (GetForegroundWindow() == Handle && previous != Handle &&
+                IsWindowVisible(previous) && !IsIconic(previous))
+                SetForegroundWindow(previous);
+            Invalidate();
+        }
+        if (selected != null)
+            selected();
     }
     public void Flip()
     {
@@ -483,6 +518,19 @@ class Toggle : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        if (MenuOpen)
+        {
+            menu.Cancel();
+            return;
+        }
+        // Windows can replay the click that dismissed a native popup to
+        // its owner. Consume only that press, never a later double-click.
+        if (justClosed)
+        {
+            justClosed = false;
+            if (unchecked(GetMessageTime() - closedAt) <= 0)
+                return;
+        }
         if (e.Button == MouseButtons.Right)
         {
             MenuAt(Cursor.Position);
@@ -497,12 +545,13 @@ class Toggle : Form
             Capture = true;
             return;
         }
-        if (e.X < S(160) && e.Y >= S(28))
+        if (e.X < S(163) && e.Y >= S(26))
         {
             MenuAt(PointToScreen(new Point(S(20), Height)));
             return;
         }
-        Flip();
+        if (e.X >= S(163) && e.X < S(218) && e.Y >= S(9) && e.Y < S(47))
+            Flip();
     }
     protected override void OnMouseMove(MouseEventArgs e)
     {
@@ -513,13 +562,14 @@ class Toggle : Form
             Location = new Point(p.X - grab.X, p.Y - grab.Y);
             return;
         }
-        bool over = e.X >= S(160) || e.X >= S(23) && e.Y < S(28);
+        bool over = e.X >= S(163) && e.X < S(218) && e.Y >= S(9) && e.Y < S(47);
         if (hover != over)
         {
             hover = over;
             Invalidate();
         }
-        Cursor = e.X < S(23) ? Cursors.SizeAll : Cursors.Hand;
+        Cursor = e.X < S(23) ? Cursors.SizeAll :
+            (over || (e.X < S(163) && e.Y >= S(26))) ? Cursors.Hand : Cursors.Default;
     }
     protected override void OnMouseUp(MouseEventArgs e)
     {
@@ -542,6 +592,12 @@ class Toggle : Form
         hover = false;
         Invalidate();
         base.OnMouseLeave(e);
+    }
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        if (drag && !Capture && MouseButtons != MouseButtons.None)
+            drag = false;
+        base.OnMouseCaptureChanged(e);
     }
     static Icon TrayIcon()
     {
@@ -570,8 +626,8 @@ class Toggle : Form
             mark.Dispose();
         }
         tip.Dispose();
-        if (menu != null)
-            menu.Dispose();
+        if (MenuOpen)
+            menu.Cancel();
         Dispose();
         Application.ExitThread();
     }
@@ -584,7 +640,7 @@ class Toggle : Form
         tray.MouseClick += (o, e) =>
         {
             if (e.Button == MouseButtons.Right)
-                MenuAt(Cursor.Position);
+                MenuAt(Cursor.Position, true);
             else
                 ShowPanel();
         };

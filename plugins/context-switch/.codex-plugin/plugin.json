@@ -1,6 +1,6 @@
 {
   "name": "context-switch",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Optional chat commands for Codex Context Toggle on Windows. Install the companion first.",
   "author": {
     "name": "bbckfy"

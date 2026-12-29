@@ -18,7 +18,9 @@ Windows 浮窗需要用户已安装 Codex Context Toggle 桌面程序。询问�
 
 按 chat.phase 回答，使用用户的语言。
 
-- queued 为已排队。本轮回复结束后才会应用，下次正常聊天将核对结果。简短回复并结束本轮，不轮询，不宣称已生效。
+- queued 表示窗口待开启或待关闭。Codex 先处理当前回复和已排队的消息，对话空闲时再尝试切换。再点浮窗开关可以取消等待。简短回复并结束本轮，不轮询，不宣称已生效。
+- restart_required 表示仍在运行旧版转接程序。提示用户完全退出 Codex（包括托盘）后重新打开，不代为退出。
+- delayed 表示切换请求尚未得到确认。queue_unconfirmed 或 not_idle 表示无法确认空闲，保留原窗口。不要替用户发送或重发任何聊天消息。
 - applying 或 awaiting_readback 代表等待应用或等待下一轮读回。verified 表示已读回目标值，仍以实测为准。ready 表示已连接。
 - not_connected 或 stale 表示未连接或记录过期。首次安装后完全退出并重开桌面端，回到原对话。仍未连接则检查用户级 CODEX_CLI_PATH 和启动方式。禁止自动退回全局改写。
 - insufficient_space 表示保留历史和 16K 余量后空间不足。不要自行压缩，可请用户决定是否先 /compact 再重试。

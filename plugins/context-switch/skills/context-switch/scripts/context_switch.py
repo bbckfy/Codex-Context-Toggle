@@ -102,6 +102,9 @@ def live(home, action):
     if not re.fullmatch(r"[0-9a-fA-F-]{36}", tid):
         return {"phase": "no_thread"}
     path = home / "context-toggle" / "live" / (tid + ".json")
+    legacy = home / "context-switch"
+    if not path.exists() and (legacy / "bin" / "ContextSwitch.exe").is_file():
+        path = legacy / "live" / (tid + ".json")
     req = path.with_suffix(".request")
     try:
         status = json.loads(path.read_bytes())
@@ -114,7 +117,11 @@ def live(home, action):
     now = int(time.time())
     if status.get("phase") == "detached" or now - status.get("at", 0) > 3600:
         return {"phase": "stale"}
+    if not status.get("idleSwitch") or not status.get("adapterVersion"):
+        return {"phase": "restart_required", "observed": status.get("observed")}
     if action in ("on", "off"):
+        if status.get("phase") == "applying":
+            return {"phase": "applying", "expected": status.get("expected")}
         model = status["model"]
         limits = model_info(home, model)
         if (
@@ -132,7 +139,8 @@ def live(home, action):
             if action == "off"
             else min(1000000, limits["max_context_window"])
         )
-        if status["used"] + 16000 >= window * 9 // 10:
+        projected = status.get("normal" if action == "off" else "extended") or window
+        if status["used"] + 16000 >= min(projected, window * 9 // 10):
             return {
                 "phase": "insufficient_space",
                 "used": status["used"],
@@ -157,8 +165,17 @@ def live(home, action):
         if (
             pending["instance"] == status["instance"]
             and pending["request"] != status["request"]
+            and pending["model"] == status["model"]
+            and pending["action"] in ("on", "off")
+            and status["phase"] != "applying"
         ):
-            status["phase"] = "queued" if now - pending["at"] <= 3600 else "expired"
+            age = now - pending["at"]
+            if not -60 <= age <= 3600:
+                status["phase"] = "expired"
+            elif status.get("running") or status.get("queueBusy"):
+                status["phase"] = "queued"
+            else:
+                status["phase"] = "applying" if age < 8 else "delayed"
             status["action"] = pending["action"]
             status.pop("expected", None)
     except (OSError, ValueError, KeyError, TypeError):

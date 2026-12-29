@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,15 @@ if not (dist / "runtime.txt").exists():
 temp = Path(tempfile.mkdtemp(dir=dist, prefix="case-"))
 home = temp / "home"
 home.mkdir()
+legacy = "--legacy" in sys.argv[1:]
+live = home / ("context-switch" if legacy else "context-toggle") / "live"
+binary = dist
+if legacy:
+    binary = home / "context-switch/bin"
+    binary.mkdir(parents=True)
+    for name in ("ContextSwitch.exe", "UITest.exe", "runtime.txt"):
+        shutil.copyfile(dist / name, binary / name)
+    print("Testing a pre-release installation path")
 catalog = json.loads((root / "tests/models.json").read_bytes())
 catalog["models"][0].update(
     context_window=272000,
@@ -32,6 +42,11 @@ calls = []
 during_turn = False
 large = False
 queued_click = None
+hold_response = threading.Event()
+hold_response.set()
+completed = []
+unloaded = []
+last_inputs = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -42,6 +57,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data = self.rfile.read(int(self.headers["Content-Length"]))
         body = json.loads(data)
         calls.append([("sample" + str(i)) in str(body.get("input")) for i in range(5)])
+        user_inputs = [r for r in body.get("input", []) if r.get("role") == "user"]
+        last_inputs.append(str(user_inputs[-1]) if user_inputs else "")
+        assert hold_response.wait(timeout=10)
         global queued_click
         if during_turn:
             queued_click = click("on")
@@ -130,7 +148,7 @@ env = {
     )
 }
 env["CODEX_HOME"] = str(home)
-command = [str(dist / "ContextSwitch.exe")]
+command = [str(binary / "ContextSwitch.exe")]
 p = subprocess.Popen(
     command
     + [
@@ -169,6 +187,12 @@ def get():
     name = v.get("method")
     if name == "thread/tokenUsage/updated":
         windows.append(v["params"]["tokenUsage"]["modelContextWindow"])
+    if name == "turn/completed":
+        completed.append(v["params"]["turn"]["status"])
+    if name == "thread/closed" or (
+        name == "thread/status/changed" and v["params"]["status"]["type"] == "notLoaded"
+    ):
+        unloaded.append(v["params"]["threadId"])
     if name == "error":
         print(v["params"]["error"]["message"][:140])
     if name and v.get("id") is not None:
@@ -218,12 +242,12 @@ def turn(i):
 
 
 def state():
-    return json.loads((home / "context-toggle/live" / f"{tid}.json").read_bytes())
+    return json.loads((live / f"{tid}.json").read_bytes())
 
 
 def click(mode):
-    subprocess.run([str(dist / "UITest.exe"), tid], env=env, check=True, timeout=8)
-    data = json.loads((home / "context-toggle/live" / f"{tid}.request").read_bytes())
+    subprocess.run([str(binary / "UITest.exe"), tid], env=env, check=True, timeout=8)
+    data = json.loads((live / f"{tid}.request").read_bytes())
     assert data["action"] == mode and data["source"] == "panel"
     return data["request"]
 
@@ -310,11 +334,7 @@ try:
     turn(0)
     assert windows[-1] == 258400
     assert skill("on")["phase"] in ["queued", "applying", "awaiting_readback"]
-    wait_for(
-        json.loads((home / "context-toggle/live" / f"{tid}.request").read_bytes())[
-            "request"
-        ]
-    )
+    wait_for(json.loads((live / f"{tid}.request").read_bytes())["request"])
     turn(1)
     assert windows[-1] == 828400
     wait_for(click("off"))
@@ -327,14 +347,57 @@ try:
     wait_for(click("off"), "insufficient_space")
     turn(6)
     assert windows[-1] == 828400 and len(calls) == 10
-    assert (home / "config.toml").read_bytes() == original
-    assert not any(
-        b"sample" in f.read_bytes() for f in (home / "context-toggle/live").glob("*")
+    # Exercise the runtime's real queue. It starts queued submissions itself.
+    # A context change must neither detach in the handoff nor synthesize input.
+    large = False
+    tid = start()
+    turn(0)
+    unloaded.clear()
+    base = len(completed)
+    n = len(calls)
+    hold_response.clear()
+    send(
+        "turn/start",
+        threadId=tid,
+        input=[dict(type="text", text="sample1")],
+        effort="low",
     )
+    for i in (2, 3):
+        send(
+            "thread/queue/add",
+            threadId=tid,
+            clientUserMessageId=f"synthetic-{i}",
+            input=[dict(type="text", text=f"sample{i}")],
+        )
+    assert len(send("thread/queue/list", threadId=tid)["data"]) == 2
+    pending = click("on")
+    assert state()["running"] and state()["request"] != pending
+    hold_response.set()
+    while len(completed) < base + 3:
+        get()
+    assert completed[base:] == ["completed"] * 3
+    assert len(calls) == n + 3 and not send("thread/queue/list", threadId=tid)["data"]
+    assert all(f"sample{i + 1}" in text for i, text in enumerate(last_inputs[n:]))
+    wait_for(pending)
+    turn(4)
+    assert windows[-1] == 828400 and all(calls[-1])
+    # A normal send directly after a click must not be lost or reordered.
+    click("off")
+    turn(5)
+    assert (
+        len(calls) == n + 5 and windows[-1] == 258400 and "sample5" in last_inputs[-1]
+    )
+    assert not unloaded, unloaded
+    print(
+        "PASS two native queued submissions, FIFO, no transient unload, immediate send"
+    )
+    assert (home / "config.toml").read_bytes() == original
+    assert not any(b"sample" in f.read_bytes() for f in live.glob("*"))
     print(
         "PASS idle reversal, busy click, readback, skill, isolation, history, shrink guard, settings"
     )
 finally:
+    hold_response.set()
     p.stdin.close()
     try:
         p.wait(5)

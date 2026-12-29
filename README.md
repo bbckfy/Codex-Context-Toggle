@@ -15,18 +15,22 @@ Switch a single Codex Desktop chat between its model's default and extended cont
 3. Open Codex and bring a local chat to the foreground. The switch appears near the upper right. If it says **No data**, wait for a normal reply to establish usage.
 4. **Check the title under the switch.** It follows the most recently used loaded chat, which can differ from the tab you are looking at. Click the title to pin a chat. Then click the switch.
 
-Drag the six dots to move the widget. Right-click to change language, reset its position or hide it. Click the green tray icon to bring it back. The widget doesn't require Python or a separate account.
+Click the arrow again, click outside the menu or press Esc to dismiss it. Drag the six dots to move the widget. Right-click to change language, reset its position or hide it. Click the green tray icon to bring it back. The widget doesn't require Python or a separate account.
 
 ## What a click does
 
 | State | What happens |
 | --- | --- |
-| Idle | The adapter requests a reload of that thread with the new budget. |
-| Queued | An answer is still running. The request waits for that turn to finish successfully. |
+| Applying | The adapter checks that the thread is idle and reloads it with the new budget. |
+| ON next / OFF next | A reply or a queued message takes priority. Click again to cancel the change while it waits. |
 | Pending | The application service accepted a reload. The next normal turn supplies the measured window. |
 | Number | The widget shows the most recent effective window reported by Codex. |
 | Too full | Recent usage plus 16,000 tokens would reach the smaller budget or compaction threshold. The change is skipped. |
 | Mismatch | The measured value differs from the requested value. Hover for details. |
+| Restart | An older adapter is still running. Fully quit Codex, including its tray process, and reopen it. |
+| Delayed / Retry | The adapter has yet to acknowledge the request or could not confirm that the thread was idle. Hover for details. |
+
+**Messages take priority.** Submissions already in the Codex queue may run with the previous budget. The switch waits until the queue drains and the thread is idle. To use the requested budget on your next message, wait for **Pending** before sending it. A click never sends, retries or deletes a chat message. An interrupted or failed turn cancels a waiting change.
 
 The adapter uses the local model catalog. Extended mode requests up to the smaller of the model maximum and one million tokens. Default mode requests the model's nominal default. Both set a thread-local compaction threshold at 90% of the requested window. Codex determines actual compaction and capacity.
 
@@ -39,7 +43,7 @@ This is an **experimental, independent Windows companion**. It relies on a launc
 - Setup detects the registered Store package and checks the SHA-256 of a locally cached Codex runtime against the packaged executable. It ships no OpenAI binaries.
 - It installs in `%LOCALAPPDATA%\Programs\CodexContextToggle` and sets the current user's `CODEX_CLI_PATH` to the adapter. Setup refuses conflicting overrides. The adapter forwards desktop communication to the official local CLI and starts the widget.
 - **The adapter can see desktop messages in memory.** It does not log their bodies, open a network listener or send analytics. Codex continues to use its normal network connections.
-- State under `$CODEX_HOME/context-toggle` includes thread IDs, model names, usage counts, requests and widget preferences. The widget reads titles from the local session index. By default `CODEX_HOME` is `%USERPROFILE%\.codex`.
+- State under `$CODEX_HOME/context-toggle` includes thread IDs, model names, usage counts, requests and widget preferences. Pre-release installations under `$CODEX_HOME/context-switch/bin` retain their original `context-switch` state folder. The widget reads titles from the local session index. By default `CODEX_HOME` is `%USERPROFILE%\.codex`.
 - The switch leaves global context settings alone. An [optional chat plugin](docs/development.md#optional-chat-plugin) also supports explicitly requested global edits. Its backups may contain private settings. Keep them local.
 
 ## Removal and troubleshooting

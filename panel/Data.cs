@@ -15,7 +15,7 @@ using System.Reflection;
 using Row = System.Collections.Generic.Dictionary<string, object>;
 [assembly:AssemblyTitle("Codex Context Toggle")]
 [assembly:AssemblyDescription("Codex 本地对话窗口控制")]
-[assembly:AssemblyVersion("2.2.0.0")]
+[assembly:AssemblyVersion("2.2.1.0")]
 namespace LocalContext
 {
 static class Data
@@ -25,7 +25,14 @@ static class Data
         Path.Combine(Environment.GetEnvironmentVariable("USERPROFILE") ??
                          Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                      ".codex");
-    public static string Root = Path.Combine(Home, "context-toggle");
+    public static string StateRoot(string home, string binaryFolder)
+    {
+        var legacy = Path.Combine(home, "context-switch");
+        return String.Equals(Path.GetFullPath(binaryFolder).TrimEnd('\\'),
+                             Path.GetFullPath(Path.Combine(legacy, "bin")), StringComparison.OrdinalIgnoreCase)
+                   ? legacy : Path.Combine(home, "context-toggle");
+    }
+    public static string Root = StateRoot(Home, AppDomain.CurrentDomain.BaseDirectory);
     public static string Live = Path.Combine(Root, "live");
     public static string Prefs = Path.Combine(Root, "toggle.json");
     public static JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
@@ -190,7 +197,10 @@ class Chat
 {
     public string Id, Instance, Model, Name, Phase, Request, Action;
     public long Last, Normal, Extended, Expected, Used, Focus, Loaded;
-    public bool Running, Modern;
+    public bool Running, Modern, QueueBusy, Delayed;
+    public string PendingId = "";
+    public bool Pending { get { return PendingId != ""; } }
+    public bool Changing { get { return Pending || Phase == "applying"; } }
     public Chat(string id, Row d)
     {
         Id = id;
@@ -202,8 +212,9 @@ class Chat
         Expected = d.N("expected");
         Used = d.N("used");
         Focus = Math.Max(d.N("focused"), d.B("idleSwitch") ? 0 : d.N("at") * 1000);
-        Modern = d.B("idleSwitch");
+        Modern = d.B("idleSwitch") && d.S("adapterVersion") != "";
         Running = d.B("running");
+        QueueBusy = d.B("queueBusy");
         Request = d.S("request");
         Phase = d.S("phase");
         Normal = d.N("normal");
@@ -213,16 +224,23 @@ class Chat
         if (Extended <= 0)
             Extended = Data.Limit(Model, true);
         var req = Data.Load(Path.Combine(Data.Live, Id + ".request"));
-        if (req.S("instance") == Instance && req.S("request") != Request && Data.Now - req.N("at") < 3600)
+        long age = Data.Now - req.N("at");
+        Guid token;
+        if (req.S("instance") == Instance && req.S("model") == Model &&
+            Guid.TryParseExact(req.S("request"), "D", out token) && req.S("request") != Request &&
+            (req.S("action") == "on" || req.S("action") == "off") && age >= -60 && age <= 3600 &&
+            Phase != "applying")
         {
             Phase = "queued";
             Action = req.S("action");
+            PendingId = req.S("request");
+            Delayed = !Running && !QueueBusy && age >= 8;
         }
     }
     public bool Enabled
     {
         get {
-            return Normal > 0 && Extended > Normal && Used > 0 && Phase != "applying";
+            return Modern && Normal > 0 && Extended > Normal && Used > 0 && Phase != "applying";
         }
     }
     public long Target
@@ -238,7 +256,9 @@ class Chat
     public bool On
     {
         get {
-            return Normal > 0 && Target > Normal;
+            // A pending click is an intention. Keep the knob at the last
+            // loaded setting until the adapter reports a completed reload.
+            return Normal > 0 && (Loaded > 0 ? Loaded : Last) > Normal;
         }
     }
     public static string K(long val)
@@ -248,23 +268,33 @@ class Chat
     public bool Warn
     {
         get {
-            return Phase != "ready" && Phase != "verified" && Phase != "applying" && Phase != "queued" &&
-                   Phase != "awaiting_readback";
+            return !Modern || Delayed || (Phase != "ready" && Phase != "verified" && Phase != "applying" &&
+                   Phase != "queued" && Phase != "awaiting_readback");
         }
     }
     public string Brief
     {
         get {
-            if (Phase == "queued")
-                return Modern ? (Running ? Language.Pick("已排队", "Queued")
-                                         : Language.Pick("切换中", "Applying"))
-                              : Language.Pick("已排队", "Queued");
+            if (!Modern)
+                return Language.Pick("请重启", "Restart");
+            if (Delayed)
+                return Language.Pick("未响应", "Delayed");
+            if (Pending && (Running || QueueBusy))
+                return Action == "on" ? Language.Pick("待开启", "ON next") : Language.Pick("待关闭", "OFF next");
+            if (Pending)
+                return Language.Pick("切换中", "Applying");
             if (Phase == "applying")
                 return Language.Pick("切换中", "Applying");
             if (Phase == "insufficient_space")
                 return Language.Pick("空间不足", "Too full");
             if (Phase == "window_mismatch")
                 return Language.Pick("未生效", "Mismatch");
+            if (Phase == "cancelled")
+                return Language.Pick("已取消", "Canceled");
+            if (Phase == "expired")
+                return Language.Pick("已过期", "Expired");
+            if (Phase == "queue_unconfirmed" || Phase == "not_idle")
+                return Language.Pick("请重试", "Retry");
             if (Warn)
                 return Language.Pick("需检查", "Check");
             if (Used == 0)
@@ -282,6 +312,24 @@ class Chat
             var tip = Name + " · " + Id.Substring(Id.Length - 6) + "\n" + Model +
                       Language.Pick("    用量 ", "    Used ") + K(Used) +
                       Language.Pick("    上次实测 ", "    Last ") + K(Last) + "\n";
+            if (!Modern)
+                return tip + Language.Pick("旧版转接程序仍在运行。请完全退出 Codex 后重新打开。",
+                                           "The old adapter is still running. Fully quit and reopen Codex.");
+            if (Pending)
+            {
+                string status = Delayed ? Language.Pick("转接程序尚未响应。", "No acknowledgement yet. ") :
+                    QueueBusy ? Language.Pick("等待 Codex 处理队列里的消息。", "Waiting for Codex to process its queue. ") :
+                    Running ? Language.Pick("等待当前回复结束。", "Waiting for this reply to finish. ") :
+                    Language.Pick("正在检查空闲状态。", "Checking whether the chat is idle. ");
+                return tip + Language.Pick("目标 ", "Target ") + K(Target) + " · " + status +
+                    Language.Pick("\n再点一次取消等待。开关不会代发消息。",
+                                  "\nClick again to cancel. The switch sends no messages.");
+            }
+            if (Phase == "cancelled")
+                return tip + Language.Pick("上轮未正常完成，已取消切换。", "The last turn did not finish. Change canceled.");
+            if (Phase == "queue_unconfirmed" || Phase == "not_idle")
+                return tip + Language.Pick("无法确认对话空闲，保留原窗口。可稍后重试。",
+                                           "Idle state unconfirmed. Window unchanged. Try again later.");
             if (Phase == "insufficient_space")
                 return tip + Language.Pick("保留历史后空间不足，已取消缩小。",
                                            "Not enough space for history. Window unchanged.");
@@ -293,21 +341,13 @@ class Chat
             if (Phase == "applying")
                 return tip + Language.Pick("正在应用，请稍候。", "Applying the request…");
             if (Phase == "awaiting_readback")
-                return tip + Language.Pick("已请求 ", "Requested ") + K(Expected) +
-                       Language.Pick("，下轮自动核验。", ". Verification follows the next turn.");
-            if (Phase == "queued")
-                return tip + Language.Pick("已请求 ", "Requested ") + K(Target) +
-                       (Modern ? Language.Pick("，等待对话空闲。", ". Waiting for the chat to be idle.")
-                               : Language.Pick("，在下一轮回复结束时应用。",
-                                               ". Applies at the end of the next turn."));
+                return tip + Language.Pick("已加载目标设置 ", "Loaded target ") + K(Expected) +
+                       Language.Pick("，下次正常聊天时核验实际容量。", ". Verify on your next normal turn.");
             if (Used <= 0)
                 return tip + Language.Pick("还没有用量记录，正常聊天后即可切换。",
                                            "Send a normal message first so Codex can report usage.");
             return tip + Language.Pick("点击切至 ", "Click to switch to ") + K(On ? Normal : Extended) +
-                   (Modern ? (Running ? Language.Pick("，本轮结束时应用。", ". Applies when this turn ends.")
-                                      : Language.Pick("，空闲时直接应用。", ". Applies while idle."))
-                           : Language.Pick("，下次普通回复结束生效。重启 Codex 后支持空闲切换。",
-                                           ". Restart Codex to enable idle changes."));
+                   Language.Pick("，对话空闲时应用。", ". Applies when idle.");
         }
     }
     public void Switch()
@@ -317,9 +357,10 @@ class Chat
         if (row.S("instance") != Instance || row.S("model") != Model || row.S("phase") == "detached")
             throw new IOException(Language.Pick("对话已变更", "Chat has changed"));
         var current = new Chat(Id, row);
-        if (!current.Enabled || current.On != On || !Enabled || current.Request != Request)
+        if (!current.Enabled || current.On != On || !Enabled || current.Request != Request ||
+            current.PendingId != PendingId)
             throw new IOException(Language.Pick("状态已更新", "Status changed"));
-        string action = On ? "off" : "on";
+        string action = Pending ? "cancel" : (On ? "off" : "on");
         var msg = new Row { { "request", Guid.NewGuid().ToString("D") },
                             { "instance", Instance },
                             { "model", Model },

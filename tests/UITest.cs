@@ -25,8 +25,7 @@ class UITest : Toggle
             Data.Live = Data.Home;
             Data.Prefs = Path.Combine(Data.Home, "unused.json");
         }
-        else if (args.Length != 1 || !Path.GetFullPath(Data.Home).StartsWith(
-                                         Path.Combine(root, "case-"), StringComparison.OrdinalIgnoreCase))
+        else if (args.Length != 1 || !Synthetic(root))
         {
             throw new Exception("Only synthetic test directories are supported.");
         }
@@ -44,6 +43,17 @@ class UITest : Toggle
             ui.OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, 185, 23, 0));
         }
     }
+    static bool Synthetic(string root)
+    {
+        var home = new DirectoryInfo(Data.Home);
+        if (home.Name != "home" || home.Parent == null || !home.Parent.Name.StartsWith("case-") ||
+            home.Parent.Parent == null || home.Parent.Parent.Name != "dist")
+            return false;
+        string actual = Path.GetFullPath(root).TrimEnd('\\');
+        return String.Equals(actual, home.Parent.Parent.FullName, StringComparison.OrdinalIgnoreCase) ||
+               String.Equals(actual, Path.Combine(home.FullName, "context-switch", "bin"),
+                             StringComparison.OrdinalIgnoreCase);
+    }
     // Render the same control the app uses. Every title, reading and pointer
     // position in the demonstration is synthetic.
     void Demo(string root)
@@ -60,6 +70,8 @@ class UITest : Toggle
             int prior = stage <= 1 ? 258400 : 828400;
             var d = new Dictionary<string, object> {
                 { "observed", prior },
+                { "loaded", stage == 0 || stage == 3 ? 258400 : 828400 },
+                { "adapterVersion", "2.2.1" },
                 { "normal", 258400 },
                 { "extended", 828400 },
                 { "expected", stage == 3 ? 258400 : 828400 },
