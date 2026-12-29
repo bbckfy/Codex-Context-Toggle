@@ -1,0 +1,33 @@
+{
+  "name": "context-switch",
+  "version": "2.2.0",
+  "description": "Optional chat commands for Codex Context Toggle on Windows. Install the companion first.",
+  "author": {
+    "name": "bbckfy"
+  },
+  "keywords": [
+    "上下文管理",
+    "context",
+    "1M"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "上下文管理",
+    "shortDescription": "用浮动开关切换当前对话的长上下文",
+    "longDescription": "为 Windows 浮动开关添加聊天指令。请先安装桌面辅助程序，再使用此插件。",
+    "developerName": "bbckfy",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "查看当前对话的上下文状态",
+      "开启当前对话的长上下文",
+      "关闭当前对话的长上下文"
+    ],
+    "brandColor": "#19736B",
+    "websiteURL": "https://github.com/bbckfy/Codex-Context-Toggle"
+  },
+  "license": "MIT"
+}

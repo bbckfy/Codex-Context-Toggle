@@ -1,0 +1,10 @@
+{
+  "name": "codex-context-toggle",
+  "interface": {"displayName": "Codex Context Toggle"},
+  "plugins": [{
+    "name": "context-switch",
+    "source": {"source": "local", "path": "./plugins/context-switch"},
+    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+    "category": "Developer Tools"
+  }]
+}

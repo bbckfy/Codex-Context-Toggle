@@ -1,0 +1,10 @@
+Codex Context Toggle is an independent Windows utility. It is not an OpenAI product.
+
+The idle unsubscribe/resume design was informed by Context Manager by Fandy-ust.
+The model fixture in tests/models.json and the loopback test approach are from or
+adapted from that project. Its MIT license is in third_party/context-control.LICENSE in the repository and context-control.LICENSE in the installed folder.
+Source https://github.com/Fandy-ust/codex-context-control
+Revision 3f2d87083226931e7a6a479527ab4e166c21dd57
+
+The Windows release contains a Go runtime. See third_party/go.LICENSE in the repository or go.LICENSE in the installed folder.
+OpenAI software and account data are not distributed with this project.
